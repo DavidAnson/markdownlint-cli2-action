@@ -5061,8 +5061,12 @@ class Ignore {
     // The cache for the result of a certain checking
     cache
   ) {
-    if (path in cache) {
-      return cache[path]
+    // Every cached result is an object, so one read both tells a hit and
+    //   fetches it, where `in` and then a read hashed the path twice.
+    const cached = cache[path]
+
+    if (cached) {
+      return cached
     }
 
     const parentPath = parentOf(path)
@@ -12474,6 +12478,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -12552,12 +12559,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -12601,7 +12612,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -16386,9 +16397,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -19350,18 +19383,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -20081,7 +20132,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -20296,6 +20350,9 @@ const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(8707)
 const Agent = __nccwpck_require__(7405)
 
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
+
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
 }
@@ -20304,16 +20361,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -20496,8 +20564,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -37083,7 +37160,7 @@ const {
   kReceivedClose,
   kResponse
 } = __nccwpck_require__(1216)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
 const { channels } = __nccwpck_require__(2414)
 const { CloseEvent } = __nccwpck_require__(5188)
 const { makeRequest } = __nccwpck_require__(9967)
@@ -37182,7 +37259,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -38743,7 +38823,7 @@ module.exports = {
 
 const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1216)
 const { states, opcodes } = __nccwpck_require__(736)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(5188)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(5188)
 const { isUtf8 } = __nccwpck_require__(4573)
 const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(1900)
 
@@ -38943,11 +39023,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -39929,6 +40024,11 @@ module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("util");
 
 var reusify = __nccwpck_require__(844)
 
+/* istanbul ignore next */
+var defer = typeof process === 'object' && typeof process.nextTick === 'function'
+  ? process.nextTick
+  : queueMicrotask
+
 function fastqueue (context, worker, _concurrency) {
   if (typeof context === 'function') {
     _concurrency = worker
@@ -39943,6 +40043,7 @@ function fastqueue (context, worker, _concurrency) {
   var cache = reusify(Task)
   var queueHead = null
   var queueTail = null
+  var _length = 0
   var _running = 0
   var errorHandler = null
 
@@ -39963,7 +40064,7 @@ function fastqueue (context, worker, _concurrency) {
       _concurrency = value
 
       if (self.paused) return
-      for (; queueHead && _running < _concurrency;) {
+      for (; !self.paused && queueHead && _running < _concurrency;) {
         _running++
         release()
       }
@@ -39993,15 +40094,7 @@ function fastqueue (context, worker, _concurrency) {
   }
 
   function length () {
-    var current = queueHead
-    var counter = 0
-
-    while (current) {
-      current = current.next
-      counter++
-    }
-
-    return counter
+    return _length
   }
 
   function getQueue () {
@@ -40024,14 +40117,14 @@ function fastqueue (context, worker, _concurrency) {
       release()
       return
     }
-    for (; queueHead && _running < _concurrency;) {
+    for (; !self.paused && queueHead && _running < _concurrency;) {
       _running++
       release()
     }
   }
 
   function idle () {
-    return _running === 0 && self.length() === 0
+    return _running === 0 && queueHead === null
   }
 
   function push (value, done) {
@@ -40044,6 +40137,7 @@ function fastqueue (context, worker, _concurrency) {
     current.errorHandler = errorHandler
 
     if (_running >= _concurrency || self.paused) {
+      _length++
       if (queueTail) {
         queueTail.next = current
         queueTail = current
@@ -40068,6 +40162,7 @@ function fastqueue (context, worker, _concurrency) {
     current.errorHandler = errorHandler
 
     if (_running >= _concurrency || self.paused) {
+      _length++
       if (queueHead) {
         current.next = queueHead
         queueHead = current
@@ -40093,6 +40188,7 @@ function fastqueue (context, worker, _concurrency) {
           queueTail = null
         }
         queueHead = next.next
+        _length--
         next.next = null
         worker.call(context, next.value, next.worked)
         if (queueTail === null) {
@@ -40109,12 +40205,14 @@ function fastqueue (context, worker, _concurrency) {
   function kill () {
     queueHead = null
     queueTail = null
+    _length = 0
     self.drain = noop
   }
 
   function killAndDrain () {
     queueHead = null
     queueTail = null
+    _length = 0
     self.drain()
     self.drain = noop
   }
@@ -40123,6 +40221,7 @@ function fastqueue (context, worker, _concurrency) {
     var current = queueHead
     queueHead = null
     queueTail = null
+    _length = 0
 
     while (current) {
       var next = current.next
@@ -40172,7 +40271,7 @@ function Task () {
 
   var self = this
 
-  this.worked = function worked (err, result) {
+  this.worked = function worked (err, result, failed) {
     var callback = self.callback
     var errorHandler = self.errorHandler
     var val = self.value
@@ -40181,7 +40280,7 @@ function Task () {
     if (self.errorHandler) {
       errorHandler(err, val)
     }
-    callback.call(self.context, err, result)
+    callback.call(self.context, err, result, failed)
     self.release(self)
   }
 }
@@ -40197,7 +40296,10 @@ function queueAsPromised (context, worker, _concurrency) {
     worker.call(this, arg)
       .then(function (res) {
         cb(null, res)
-      }, cb)
+      }, function (err) {
+        // Promise rejection reasons can be falsy.
+        cb(err, undefined, true)
+      })
   }
 
   var queue = fastqueue(context, asyncWrapper, _concurrency)
@@ -40213,8 +40315,8 @@ function queueAsPromised (context, worker, _concurrency) {
 
   function push (value) {
     var p = new Promise(function (resolve, reject) {
-      pushCb(value, function (err, result) {
-        if (err) {
+      pushCb(value, function (err, result, failed) {
+        if (err || failed) {
           reject(err)
           return
         }
@@ -40232,8 +40334,8 @@ function queueAsPromised (context, worker, _concurrency) {
 
   function unshift (value) {
     var p = new Promise(function (resolve, reject) {
-      unshiftCb(value, function (err, result) {
-        if (err) {
+      unshiftCb(value, function (err, result, failed) {
+        if (err || failed) {
           reject(err)
           return
         }
@@ -40251,7 +40353,7 @@ function queueAsPromised (context, worker, _concurrency) {
 
   function drained () {
     var p = new Promise(function (resolve) {
-      process.nextTick(function () {
+      defer(function () {
         if (queue.idle()) {
           resolve()
         } else {
@@ -43720,7 +43822,7 @@ var REBuilder = class {
 		return this.cache.text_separators ??= /[><\uff5c]/;
 	}
 	get_pseudo_letter() {
-		return this.cache.src_pseudo_letter ??= new RegExp(`(?:(?!${this.get_text_separators().source}|${this.src_ZPCc})${this.src_Any})`);
+		return this.cache.src_pseudo_letter ??= new RegExp(`(?:(?!${this.get_text_separators().source}|${this.src_ZPCc})(?:${this.src_Any}))`);
 	}
 	get_ipv4_addr() {
 		return this.cache.src_ip4 ??= /* @__PURE__ */ new RegExp("(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])[.]){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])");
@@ -43749,7 +43851,7 @@ var REBuilder = class {
 		return this.cache.src_path_terminator ??= new RegExp(`${this.src_ZPCc}|${this.get_text_separators().source}`);
 	}
 	get_path() {
-		return this.cache.src_path ??= new RegExp(`(?:[/?#](?:${this.nestedPairRE("[", "]")}|${this.nestedPairRE("(", ")")}|${this.nestedPairRE("{", "}")}|\\"(?:(?!${this.src_ZCc}|["]).){1,100}\\"|\\'(?:(?!${this.src_ZCc}|[']).){1,100}\\'|\\'(?=${this.get_pseudo_letter().source}|[-])|\\.{2,20}[:]?[a-zA-Z0-9%/&]|\\.(?!${this.src_ZCc}|[.]|$)|` + (this.opts["---"] ? "\\-(?!--(?:[^-]|$))(?:-{0,19})|" : "\\-{1,20}|") + `,(?!${this.src_ZCc}|$)|;(?!${this.src_ZCc}|$)|\\!{1,20}(?!${this.src_ZCc}|[!]|$)|\\?(?!${this.src_ZCc}|[?]|$)|` + this.get_path_extra().source + `[\\\\/:%@#&=_~*]|(?!${this.get_path_terminator().source}).){1,${this.opts.maxLength}}|\\/)?`);
+		return this.cache.src_path ??= new RegExp(`(?:[/?#](?:${this.nestedPairRE("[", "]")}|${this.nestedPairRE("(", ")")}|${this.nestedPairRE("{", "}")}|\\"(?:(?!${this.src_ZCc}|["]).){1,100}\\"|\\'(?:(?!${this.src_ZCc}|[']).){1,100}\\'|\\'(?=${this.get_pseudo_letter().source}|[-]|:[a-zA-Z0-9])|\\.{2,20}[:]?[a-zA-Z0-9%/&]|\\.(?!${this.src_ZCc}|[.)]|$)|` + (this.opts["---"] ? "\\-(?!--(?:[^-]|$))(?:-{0,19})|" : "\\-{1,20}|") + `,(?!${this.src_ZCc}|$)|;(?!${this.src_ZCc}|$)|\\!{1,20}(?!${this.src_ZCc}|[!]|$)|\\?(?!${this.src_ZCc}|[?]|$)|` + this.get_path_extra().source + `[\\\\/:%@#&=_~*]|(?!${this.get_path_terminator().source}).){1,${this.opts.maxLength}}|\\/)?`);
 	}
 	get_mail_name() {
 		return this.cache.src_mail_name ??= /* @__PURE__ */ new RegExp("[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9](?:[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9]|[.](?=[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9])){0,63}");
@@ -43767,13 +43869,13 @@ var REBuilder = class {
 		return this.cache.src_domain_root ??= new RegExp("(?:" + this.get_xn().source + `|${this.get_pseudo_letter().source}{1,63})`);
 	}
 	get_domain() {
-		return this.cache.src_domain ??= new RegExp("(?:" + this.get_xn().source + `|(?:${this.get_pseudo_letter().source})|(?:${this.get_pseudo_letter().source}(?:-|${this.get_pseudo_letter().source}){0,61}${this.get_pseudo_letter().source}))`);
+		return this.cache.src_domain ??= new RegExp(`(?:(?:${this.get_pseudo_letter().source})|(?:${this.get_pseudo_letter().source}(?:-|${this.get_pseudo_letter().source}){0,61}${this.get_pseudo_letter().source}))`);
 	}
 	get_url_host_port() {
 		return this.cache.url_host_port ??= new RegExp("(?:" + this.get_ipv6_url_host().source + `|(?:(?:(?:${this.get_domain().source})\\.){0,10}${this.get_domain().source}))` + this.get_port().source + this.get_host_terminator().source);
 	}
-	get_fuzzy_url_host_port() {
-		return this.cache.fuzzy_url_host_port ??= new RegExp("(?:" + (this.opts.fuzzyIP ? this.get_ipv4_addr().source + "|" : "") + `(?:(?:(?:${this.get_domain().source})\\.){1,10}(?:${this.get_tld().source})))` + this.get_host_terminator().source);
+	get_fuzzy_url_host() {
+		return this.cache.fuzzy_url_host ??= new RegExp(`(?:(?:${this.get_domain().source})\\.){1,10}(?:${this.get_tld().source})` + this.get_host_terminator().source, "i");
 	}
 	get_mail_host() {
 		return this.cache.src_mail_host ??= new RegExp("(?:" + this.get_ipv6_mail_host().source + `|(?:(?:(?:${this.get_domain().source})\\.){0,4}${this.get_domain().source}))` + this.get_host_terminator().source);
@@ -43787,8 +43889,20 @@ var REBuilder = class {
 	get_fuzzy_mail_host_search() {
 		return this.cache.mail_fuzzy_host_search ??= new RegExp(`@${this.get_fuzzy_mail_host().source}`, "ig");
 	}
-	get_fuzzy_link_search() {
-		return this.cache.link_fuzzy_search ??= new RegExp(`(^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))(?:(?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host_port().source}${this.get_path().source})`, "ig");
+	get_tld_search() {
+		return this.cache.tld_search ??= new RegExp(`\\.(?:${this.get_tld().source})` + this.get_host_terminator().source, "ig");
+	}
+	get_fuzzy_ipv4_search() {
+		return this.cache.fuzzy_ipv4_search ??= new RegExp(`(?:^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))(${this.get_ipv4_addr().source})` + this.get_host_terminator().source, "ig");
+	}
+	get_fuzzy_link_host_validator() {
+		return this.cache.fuzzy_link_host_validator ??= new RegExp(`(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc})((?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host().source})$`, "i");
+	}
+	get_fuzzy_link_host_at_start_validator() {
+		return this.cache.fuzzy_link_host_at_start_validator ??= new RegExp(`(?:^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))((?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host().source})$`, "i");
+	}
+	get_path_validator() {
+		return this.cache.path_validator ??= new RegExp(this.get_path().source, "iy");
 	}
 	get_http_validator() {
 		return this.cache.http_validator ??= new RegExp("\\/\\/" + (this.opts.urlAuth ? this.get_auth().source : "") + this.get_url_host_port().source + this.get_path().source, "iy");
@@ -43829,15 +43943,11 @@ var defaultSchemas = {
 	"ftp:": web_schema,
 	"//": {
 		validate: function(text, pos, self) {
+			if (pos >= 3 && (text[pos - 3] === ":" || text[pos - 3] === "/")) return 0;
 			const re = self.re.get_relative_proto_validator();
 			re.lastIndex = pos;
 			const m = re.exec(text);
-			if (m) {
-				if (pos >= 3 && text[pos - 3] === ":") return 0;
-				if (pos >= 3 && text[pos - 3] === "/") return 0;
-				return m[0].length;
-			}
-			return 0;
+			return m ? m[0].length : 0;
 		},
 		normalize: (match, self) => self.normalize(match)
 	},
@@ -44005,9 +44115,12 @@ var LinkifyIt = class {
 		re.lastIndex = 0;
 		while ((m = re.exec(text)) !== null) if (this.testSchemaAt(text, m[2], re.lastIndex)) return true;
 		if (this.__opts__.fuzzyLink && this.__schemas__["http:"]) {
-			re = this.re.get_fuzzy_link_search();
-			re.lastIndex = 0;
-			if (re.exec(text) !== null) return true;
+			if (this.__opts__.fuzzyIP) {
+				re = this.re.get_fuzzy_ipv4_search();
+				re.lastIndex = 0;
+				if (re.test(text)) return true;
+			}
+			if (this.findFuzzyLinkHost(text, 0)) return true;
 		}
 		if (this.__opts__.fuzzyEmail && this.__schemas__["mailto:"]) {
 			if (text.indexOf("@") >= 0) {
@@ -44021,6 +44134,28 @@ var LinkifyIt = class {
 			}
 		}
 		return false;
+	}
+	findFuzzyLinkHost(text, pos) {
+		const re = this.re.get_tld_search();
+		re.lastIndex = pos;
+		let m;
+		while ((m = re.exec(text)) !== null) {
+			let start = Math.max(0, pos - 2, m.index - 64);
+			if (start > 0 && text.charCodeAt(start) >= 56320 && text.charCodeAt(start) <= 57343 && text.charCodeAt(start - 1) >= 55296 && text.charCodeAt(start - 1) <= 56319) start--;
+			const host = (start === 0 ? this.re.get_fuzzy_link_host_at_start_validator() : this.re.get_fuzzy_link_host_validator()).exec(text.slice(start, re.lastIndex));
+			if (!host) continue;
+			const index = re.lastIndex - host[1].length;
+			if (index < pos) continue;
+			if (this.__opts__["---"] && text[re.lastIndex] === "-") {
+				const fullHost = this.re.get_fuzzy_url_host().exec(text.slice(index));
+				if (fullHost && fullHost[0].length > host[1].length) continue;
+			}
+			return {
+				schema: "",
+				index,
+				lastIndex: re.lastIndex
+			};
+		}
 	}
 	/**
 	* Similar to {@link LinkifyIt.test} but checks only specific protocol tail exactly
@@ -44043,21 +44178,24 @@ var LinkifyIt = class {
 	match(text) {
 		const result = [];
 		const schemaRe = this.re.get_schema_search();
-		let fuzzyLinkRe;
+		let fuzzyIPRe;
 		let mailHostRe;
 		let mailNameRe;
+		let fuzzyDomainCandidate;
+		let fuzzyIPCandidate;
 		let fuzzyLinkCandidate;
 		let fuzzyEmailCandidate;
 		let schemaPrefix;
 		let schemaDone = false;
-		let fuzzyLinkDone = false;
+		let fuzzyDomainDone = !this.__opts__.fuzzyLink || !this.__schemas__["http:"];
+		let fuzzyIPDone = fuzzyDomainDone || !this.__opts__.fuzzyIP;
 		let fuzzyEmailDone = false;
 		let pos = 0;
 		if (!text.length) return null;
 		schemaRe.lastIndex = 0;
-		if (this.__opts__.fuzzyLink && this.__schemas__["http:"]) {
-			fuzzyLinkRe = this.re.get_fuzzy_link_search();
-			fuzzyLinkRe.lastIndex = 0;
+		if (!fuzzyIPDone) {
+			fuzzyIPRe = this.re.get_fuzzy_ipv4_search();
+			fuzzyIPRe.lastIndex = 0;
 		}
 		if (this.__opts__.fuzzyEmail && this.__schemas__["mailto:"]) {
 			mailHostRe = this.re.get_fuzzy_mail_host_search();
@@ -44086,26 +44224,33 @@ var LinkifyIt = class {
 					if (mailHostRe.lastIndex < scanFrom) mailHostRe.lastIndex = scanFrom;
 				}
 			}
-			if (fuzzyLinkRe && !fuzzyLinkDone && (!fuzzyLinkCandidate || fuzzyLinkCandidate.index < pos)) {
-				if (fuzzyLinkRe.lastIndex < scanFrom) fuzzyLinkRe.lastIndex = scanFrom;
-				for (;;) {
-					const m = fuzzyLinkRe.exec(text);
-					if (!m) {
-						fuzzyLinkDone = true;
-						fuzzyLinkCandidate = void 0;
-						break;
-					}
-					fuzzyLinkCandidate = {
-						schema: "",
-						index: m.index + m[1].length,
-						lastIndex: m.index + m[0].length
-					};
-					if (fuzzyLinkCandidate.index >= pos) break;
-					if (fuzzyLinkRe.lastIndex < scanFrom) fuzzyLinkRe.lastIndex = scanFrom;
+			if ((!fuzzyDomainDone || !fuzzyIPDone) && (!fuzzyLinkCandidate || fuzzyLinkCandidate.index < pos)) {
+				if (!fuzzyDomainDone && (!fuzzyDomainCandidate || fuzzyDomainCandidate.index < pos)) {
+					fuzzyDomainCandidate = this.findFuzzyLinkHost(text, pos);
+					if (!fuzzyDomainCandidate) fuzzyDomainDone = true;
 				}
+				if (fuzzyIPRe && !fuzzyIPDone && (!fuzzyIPCandidate || fuzzyIPCandidate.index < pos)) {
+					if (fuzzyIPRe.lastIndex < pos - 2) fuzzyIPRe.lastIndex = pos - 2;
+					for (;;) {
+						const m = fuzzyIPRe.exec(text);
+						if (!m) {
+							fuzzyIPDone = true;
+							fuzzyIPCandidate = void 0;
+							break;
+						}
+						fuzzyIPCandidate = {
+							schema: "",
+							index: fuzzyIPRe.lastIndex - m[1].length,
+							lastIndex: fuzzyIPRe.lastIndex
+						};
+						if (fuzzyIPCandidate.index >= pos) break;
+					}
+				}
+				fuzzyLinkCandidate = fuzzyDomainCandidate;
+				if (fuzzyIPCandidate && (!fuzzyLinkCandidate || fuzzyIPCandidate.index <= fuzzyLinkCandidate.index)) fuzzyLinkCandidate = fuzzyIPCandidate;
 			}
 			let fuzzyCandidate = fuzzyEmailCandidate;
-			if (!fuzzyCandidate || fuzzyLinkCandidate && (fuzzyLinkCandidate.index < fuzzyCandidate.index || fuzzyLinkCandidate.index === fuzzyCandidate.index && fuzzyLinkCandidate.lastIndex > fuzzyCandidate.lastIndex)) fuzzyCandidate = fuzzyLinkCandidate;
+			if (!fuzzyCandidate || fuzzyLinkCandidate && fuzzyLinkCandidate.index < fuzzyCandidate.index) fuzzyCandidate = fuzzyLinkCandidate;
 			let schemaCandidate;
 			if (!schemaDone) for (;;) {
 				if (!schemaPrefix) {
@@ -44140,6 +44285,16 @@ var LinkifyIt = class {
 			}
 			let candidate = schemaCandidate;
 			if (!candidate || fuzzyEmailCandidate && (fuzzyEmailCandidate.index < candidate.index || fuzzyEmailCandidate.index === candidate.index && fuzzyEmailCandidate.lastIndex > candidate.lastIndex)) candidate = fuzzyEmailCandidate;
+			if (fuzzyLinkCandidate && (!candidate || fuzzyLinkCandidate.index <= candidate.index)) {
+				const pathRe = this.re.get_path_validator();
+				pathRe.lastIndex = fuzzyLinkCandidate.lastIndex;
+				const path = pathRe.exec(text);
+				fuzzyLinkCandidate = {
+					schema: "",
+					index: fuzzyLinkCandidate.index,
+					lastIndex: path ? pathRe.lastIndex : fuzzyLinkCandidate.lastIndex
+				};
+			}
 			if (!candidate || fuzzyLinkCandidate && (fuzzyLinkCandidate.index < candidate.index || fuzzyLinkCandidate.index === candidate.index && fuzzyLinkCandidate.lastIndex > candidate.lastIndex)) candidate = fuzzyLinkCandidate;
 			if (!candidate) break;
 			if (candidate === fuzzyEmailCandidate) fuzzyEmailCandidate = void 0;
@@ -82132,7 +82287,7 @@ const appendToArray = (destination, source) => {
 // @ts-check
 
 const packageName = "markdownlint-cli2";
-const packageVersion = "0.24.2";
+const packageVersion = "0.25.0";
 
 const libraryName = "markdownlint";
 
@@ -83575,8 +83730,8 @@ const tomlParse = (text) => parse_parse(text);
 
 /* harmony default export */ const toml_parse = (tomlParse);
 
-;// CONCATENATED MODULE: ./node_modules/js-yaml/dist/js-yaml.mjs
-/*! js-yaml 5.5.0 https://github.com/nodeca/js-yaml @license MIT */
+;// CONCATENATED MODULE: ./node_modules/markdownlint-cli2/node_modules/js-yaml/dist/js-yaml.mjs
+/*! js-yaml 5.5.1 https://github.com/nodeca/js-yaml @license MIT */
 //#region src/tag.ts
 /**
 * Returned by a scalar resolver when the source does not match its tag.
@@ -84549,7 +84704,8 @@ var YAML11_SCHEMA = new Schema([
 *
 * The schema is based on YAML 1.1, but extends `!!int` and `!!float` to accept
 * both YAML 1.1 and Core Schema forms, since Core Schema supports some forms
-* that YAML 1.1 does not.
+* that YAML 1.1 does not. `!!timestamp` also accepts invalid dates of the
+* timestamp shape (e.g. `2023-02-30`), as js-yaml 3.x/4.x does.
 *
 * @category Schemas
 */
@@ -84565,6 +84721,9 @@ var DUMP_SCHEMA = YAML11_SCHEMA.withTags({
 		const result = floatYaml11Tag.resolve(source, isExplicit, tagName);
 		return result === NOT_RESOLVED ? floatCoreTag.resolve(source, isExplicit, tagName) : result;
 	}
+}, {
+	...timestampTag,
+	resolve: (source) => YAML_DATE_REGEXP.test(source) || YAML_TIMESTAMP_REGEXP.test(source) ? /* @__PURE__ */ new Date(NaN) : NOT_RESOLVED
 });
 //#endregion
 //#region src/tag/mapping/real_map.ts
@@ -84616,22 +84775,42 @@ var realMapTag = defineMappingTag("tag:yaml.org,2002:map", {
 });
 //#endregion
 //#region src/tag/mapping/legacy_map.ts
+var MAX_SEQ_KEY_ITEMS = 20;
+var MAX_SEQ_KEY_LENGTH = 256;
 function normalizeKey(key) {
 	if (Array.isArray(key)) {
-		const array = Array.prototype.slice.call(key);
-		for (let index = 0; index < array.length; index++) {
-			if (Array.isArray(array[index])) return null;
-			if (typeof array[index] === "object" && Object.prototype.toString.call(array[index]) === "[object Object]") array[index] = "[object Object]";
+		let result = "";
+		for (let index = 0; index < key.length; index++) {
+			if (index === MAX_SEQ_KEY_ITEMS || result.length === MAX_SEQ_KEY_LENGTH) return result + "...";
+			let item = key[index];
+			if (Array.isArray(item)) return null;
+			if (index > 0) result += ",";
+			const remaining = MAX_SEQ_KEY_LENGTH - result.length;
+			if (item === null || item === void 0) item = "";
+			else if (typeof item === "object") {
+				const cls = Object.prototype.toString.call(item);
+				if (cls === "[object Object]") item = "[object Object]";
+				else if (cls === "[object Uint8Array]") item = "[Binary]";
+			}
+			const part = String(item);
+			if (part.length > remaining) return result + part.slice(0, remaining) + "...";
+			result += part;
 		}
-		return String(array);
+		return result;
 	}
-	if (typeof key === "object" && Object.prototype.toString.call(key) === "[object Object]") return "[object Object]";
+	if (typeof key === "object" && key !== null) {
+		const cls = Object.prototype.toString.call(key);
+		if (cls === "[object Object]") return "[object Object]";
+		if (cls === "[object Uint8Array]") return null;
+	}
 	return String(key);
 }
 /**
-* This implementation exists solely to reproduce v4 behavior exactly. Its use
-* is strongly discouraged. If complex or non-string keys are needed, use
-* {@link realMapTag} instead.
+* This implementation preserves v4-style key coercion, but truncates sequence
+* keys after 20 elements or 256 characters, appending `...` when truncated.
+* Binary keys are rejected; binary elements of sequence keys become `[Binary]`.
+* Its use is strongly discouraged. If complex or non-string keys are needed,
+* use {@link realMapTag} instead.
 *
 * @category Tags
 */
@@ -84645,7 +84824,7 @@ var legacyMapTag = defineMappingTag("tag:yaml.org,2002:map", {
 	},
 	addPair: (container, key, value) => {
 		const normalizedKey = normalizeKey(key);
-		if (normalizedKey === null) return "nested arrays are not supported inside keys";
+		if (normalizedKey === null) return Array.isArray(key) ? "nested arrays are not supported inside keys" : "binary keys are not supported";
 		if (normalizedKey === "__proto__") Object.defineProperty(container, normalizedKey, {
 			value,
 			enumerable: true,
@@ -86038,9 +86217,9 @@ function parseNode(state, parentIndent, nodeContext, allowToSeek, allowCompact, 
 	}
 	if (indentStatus === 1) while (true) {
 		const ch = state.input.charCodeAt(state.position);
-		const propertyState = snapshotState(state);
-		if (atNewLine && indentStatus !== 1 && (ch === 33 || ch === 38)) break;
-		if (atNewLine && allowBlockStyles && (props.tagStart !== NO_RANGE$1 || props.anchorStart !== NO_RANGE$1) && (ch === 33 || ch === 38)) {
+		if (ch !== 33 && ch !== 38) break;
+		if (atNewLine && indentStatus !== 1) break;
+		if (atNewLine && allowBlockStyles && (props.tagStart !== NO_RANGE$1 || props.anchorStart !== NO_RANGE$1)) {
 			const fallbackState = snapshotState(state);
 			const flowIndent = parentIndent + 1;
 			if (readBlockMapping(state, state.position - state.lineStart, flowIndent, props) && state.events[fallbackState.eventsLength]?.type === EVENT_ID.MAPPING) {
@@ -86050,6 +86229,7 @@ function parseNode(state, parentIndent, nodeContext, allowToSeek, allowCompact, 
 			restoreState(state, fallbackState);
 		}
 		if (atNewLine && (ch === 33 && props.tagStart !== NO_RANGE$1 || ch === 38 && props.anchorStart !== NO_RANGE$1)) break;
+		const propertyState = snapshotState(state);
 		if (!readTagProperty(state, props, nodeContext === CONTEXT_FLOW_IN) && !readAnchorProperty(state, props)) break;
 		if (propertyStart === null) propertyStart = propertyState;
 		if (skipSeparationSpace(state, true)) {
@@ -86149,8 +86329,10 @@ function readDocument(state) {
 	} else if (hasDirectives) throwError(state, "directives end mark is expected");
 	const documentEventIndex = state.events.length;
 	if (!explicitStart && state.position === state.lineStart && state.input.charCodeAt(state.position) === 46 && testDocumentSeparator(state)) {
+		const markerLine = state.line;
 		state.position += 3;
 		skipSeparationSpace(state, true);
+		if (state.line === markerLine && state.position < state.length) throwError(state, "end of the stream or a document separator is expected");
 		return;
 	}
 	addDocumentEvent(state, explicitStart, false);
@@ -86469,6 +86651,7 @@ var DEFAULT_SCALAR_STYLE_RULES = {
 	doubleQuoteWhitespaceOnly,
 	applyForceQuotesOption,
 	tryLongOrMultilineAsBlock,
+	forbidRootBlockScalarWithIndentIndicator,
 	quoteInvalidPlain,
 	fallbackToDoubleQuoted
 };
@@ -86520,6 +86703,11 @@ function tryLongOrMultilineAsBlock(layout) {
 	}
 	if (shouldFold) layout.style = SCALAR_STYLE.FOLDED_BLOCK;
 	else if (multiline) layout.style = SCALAR_STYLE.LITERAL_BLOCK;
+}
+function forbidRootBlockScalarWithIndentIndicator(layout) {
+	if (layout.parent !== null) return;
+	if (layout.style !== SCALAR_STYLE.LITERAL_BLOCK && layout.style !== SCALAR_STYLE.FOLDED_BLOCK) return;
+	if (/^\n* /.test(layout.node.value)) layout.style = SCALAR_STYLE.DOUBLE_QUOTED;
 }
 function quoteInvalidPlain(layout) {
 	if (layout.style === SCALAR_STYLE.PLAIN && !hasBit(layout.allowedStylesMask, SCALAR_STYLE.PLAIN)) layout.style = _preferredQuotedStyle(layout);
@@ -86799,7 +86987,7 @@ function scalarLayout(state, node, parent, level, isKey, flowOnly) {
 		flowOnly,
 		shiftOfParent: level === 0 ? -1 : state.indent * (level - 1),
 		shiftOfContent: state.indent * Math.max(1, level),
-		shiftOfFirstLine: level === 0 ? 0 : state.indent * level,
+		shiftOfFirstLine: isKey && !flowOnly ? state.indent * (level - 1) : level === 0 ? 0 : state.indent * level,
 		presenterOptions: state,
 		allowedStylesMask: 0,
 		style: node.style
@@ -87012,6 +87200,35 @@ function defaultCompareFn(a, b) {
 	if (x > y) return 1;
 	return 0;
 }
+function sortMappingKeys(documents, compareFn) {
+	for (const doc of documents) {
+		const anchors = /* @__PURE__ */ new Map();
+		visit([doc], (node) => {
+			if (node.kind !== "alias" && node.anchor !== void 0) anchors.set(node.anchor, node);
+			if (node.kind !== "mapping") return;
+			node.items.sort((a, b) => compareFn(a.key.kind === "scalar" ? a.key.value : "", b.key.kind === "scalar" ? b.key.value : ""));
+		});
+		if (anchors.size === 0) continue;
+		function placeAnchors(node) {
+			if (node.anchor !== void 0) {
+				const target = anchors.get(node.anchor);
+				if (!target) return {
+					kind: "alias",
+					anchor: node.anchor
+				};
+				anchors.delete(node.anchor);
+				node = target;
+			}
+			if (node.kind === "sequence") for (let i = 0; i < node.items.length; i++) node.items[i] = placeAnchors(node.items[i]);
+			else if (node.kind === "mapping") for (const item of node.items) {
+				item.key = placeAnchors(item.key);
+				item.value = placeAnchors(item.value);
+			}
+			return node;
+		}
+		if (doc.contents) doc.contents = placeAnchors(doc.contents);
+	}
+}
 /**
 * Serializes JS object as a YAML document. By default it can dump every
 * supported YAML type, so it throws an exception if you try to dump regexps or
@@ -87029,18 +87246,12 @@ function dump(input, options = {}) {
 		noRefs: opts.noRefs,
 		skipInvalid: opts.skipInvalid
 	});
+	if (opts.sortKeys) sortMappingKeys(documents, opts.sortKeys === true ? defaultCompareFn : opts.sortKeys);
 	if (opts.flowLevel >= 0) visit(documents, (node, ctx) => {
 		if (ctx.depth < opts.flowLevel) return;
 		if (node.kind === "sequence" || node.kind === "mapping") node.style = COLLECTION_STYLE.FLOW;
 		return VISIT_SKIP;
 	});
-	if (opts.sortKeys) {
-		const compareFn = opts.sortKeys === true ? defaultCompareFn : opts.sortKeys;
-		visit(documents, (node) => {
-			if (node.kind !== "mapping") return;
-			node.items.sort((a, b) => compareFn(a.key.kind === "scalar" ? a.key.value : "", b.key.kind === "scalar" ? b.key.value : ""));
-		});
-	}
 	opts.transform(documents);
 	return present(documents, {
 		...pick(opts, Object.keys(DEFAULT_PRESENTER_OPTIONS)),
@@ -87336,11 +87547,11 @@ const resolveModulePaths = (/** @type {string} */ dir, /** @type {string[]} */ m
 );
 
 // Import a module ID with a custom directory in the path
-const importModule = async (/** @type {string[] | string} */ dirOrDirs, /** @type {any} */ id, /** @type {boolean} */ noImport) => {
+const importModule = async (/** @type {string[] | string} */ dirOrDirs, /** @type {any} */ id, /** @type {boolean} */ noModules) => {
   if (typeof id !== "string") {
     return id;
   }
-  if (noImport) {
+  if (noModules) {
     return null;
   }
   const dirs = Array.isArray(dirOrDirs) ? dirOrDirs : [ dirOrDirs ];
@@ -87372,19 +87583,19 @@ const importModule = async (/** @type {string[] | string} */ dirOrDirs, /** @typ
 };
 
 // Import an array of modules by ID
-const importModuleIds = (/** @type {string[]} */ dirs, /** @type {any[]} */ ids, /** @type {boolean} */ noImport) => (
+const importModuleIds = (/** @type {string[]} */ dirs, /** @type {any[]} */ ids, /** @type {boolean} */ noModules) => (
   Promise.all(
     ids.map(
-      (id) => importModule(dirs, id, noImport)
+      (id) => importModule(dirs, id, noModules)
     )
   ).then((results) => results.filter(Boolean))
 );
 
 // Import an array of modules by ID (preserving parameters)
-const importModuleIdsAndParams = (/** @type {string[]} */ dirs, /** @type {any[][]} */ idsAndParams, /** @type {boolean} */ noImport) => (
+const importModuleIdsAndParams = (/** @type {string[]} */ dirs, /** @type {any[][]} */ idsAndParams, /** @type {boolean} */ noModules) => (
   Promise.all(
     idsAndParams.map(
-      (idAndParams) => importModule(dirs, idAndParams[0], noImport).
+      (idAndParams) => importModule(dirs, idAndParams[0], noModules).
         then((module) => module && [ module, ...idAndParams.slice(1) ])
     )
   ).then((results) => results.filter(Boolean))
@@ -87415,13 +87626,14 @@ const extendOptionsObject = (/** @type {ExecutionContext} */ context, /** @type 
       context,
       config,
       configPath
+      // eslint-disable-next-line @stylistic/list-style
     ))
   );
 };
 
 // Read an options or config file in any format and return the object
 const readOptionsOrConfig = async (/** @type {ExecutionContext} */ context, /** @type {string} */ configPath, /** @type {string | undefined} */ configPointer) => {
-  const { fs, noImport } = context;
+  const { fs, noModules } = context;
   const basename = pathPosix.basename(configPath);
   const dirname = pathPosix.dirname(configPath);
   let options = null;
@@ -87433,13 +87645,13 @@ const readOptionsOrConfig = async (/** @type {ExecutionContext} */ context, /** 
     } else if (basename.endsWith(".markdownlint-cli2.yaml")) {
       options = await readYaml(configPath, fs);
     } else if (basename.endsWith(".markdownlint-cli2.cjs") || basename.endsWith(".markdownlint-cli2.mjs")) {
-      options = clone_options(await importModule(dirname, basename, noImport));
+      options = clone_options(await importModule(dirname, basename, noModules));
     } else if (basename.endsWith(".markdownlint.jsonc") || basename.endsWith(".markdownlint.json")) {
       config = await readJsonc(configPath, fs);
     } else if (basename.endsWith(".markdownlint.yaml") || basename.endsWith(".markdownlint.yml")) {
       config = await readYaml(configPath, fs);
     } else if (basename.endsWith(".markdownlint.cjs") || basename.endsWith(".markdownlint.mjs")) {
-      config = clone_options(await importModule(dirname, basename, noImport));
+      config = clone_options(await importModule(dirname, basename, noModules));
     } else if (basename.endsWith(".jsonc") || basename.endsWith(".json")) {
       unknown = await readJsonc(configPath, fs);
     } else if (basename.endsWith(".toml")) {
@@ -87447,7 +87659,7 @@ const readOptionsOrConfig = async (/** @type {ExecutionContext} */ context, /** 
     } else if (basename.endsWith(".yaml") || basename.endsWith(".yml")) {
       unknown = await readYaml(configPath, fs);
     } else if (basename.endsWith(".cjs") || basename.endsWith(".mjs")) {
-      unknown = clone_options(await importModule(dirname, basename, noImport));
+      unknown = clone_options(await importModule(dirname, basename, noModules));
     } else {
       throw new Error(
         "Configuration file should be one of the supported names " +
@@ -87517,7 +87729,7 @@ const showHelp = (/** @type {Logger} */ logMessage, /** @type {boolean} */ showB
   }
   logMessage(`https://github.com/DavidAnson/markdownlint-cli2
 
-Syntax: markdownlint-cli2 glob0 [glob1] [...] [globN] [--config file] [--configPointer pointer] [--fix] [--format] [--help] [--no-globs]
+Syntax: markdownlint-cli2 glob0 [glob1] [...] [globN] [--config file] [--configPointer pointer] [--fix] [--format] [--help] [--no-globs] [--no-modules]
 
 Glob expressions (from the globby library):
 - * matches any number of characters, but not /
@@ -87540,6 +87752,7 @@ Optional parameters:
 - --format        reads standard input (stdin), applies fixes, writes standard output (stdout)
 - --help          writes this message to the console and exits without doing anything else
 - --no-globs      ignores the "globs" property if present in the top-level options object
+- --no-modules    disables support for JavaScript modules by configuration, custom rules, etc.
 
 Configuration via:
 - .markdownlint-cli2.jsonc
@@ -87550,16 +87763,15 @@ Configuration via:
 - .markdownlint.cjs or .markdownlint.mjs
 
 Cross-platform compatibility:
-- UNIX and Windows shells expand globs according to different rules; quoting arguments is recommended
-- Some Windows shells don't handle single-quoted (') arguments well; double-quote (") is recommended
+- UNIX and Windows shells expand globs according to different rules; quoting parameters is recommended
+- Some Windows shells don't handle single-quoted (') parameters well; double-quote (") is recommended
 - Shells that expand globs do not support negated patterns (!node_modules); quoting is required here
 - Some UNIX shells parse exclamation (!) in double-quotes; hashtag (#) is recommended in these cases
 - The path separator is forward slash (/) on all platforms; backslash (\\) is automatically converted
 - On any platform, passing the parameter "--" causes all remaining parameters to be treated literally
 
 The most compatible syntax for cross-platform support:
-$ markdownlint-cli2 "**/*.md" "#node_modules"`
-  );
+$ markdownlint-cli2 "**/*.md" "#node_modules"`);
   return 2;
 };
 
@@ -87567,12 +87779,12 @@ $ markdownlint-cli2 "**/*.md" "#node_modules"`
 // Options inputs do not need special handling
 const readJsoncWrapper = (/** @type {ConfigurationHandlerParams} */ { file, fs }) => readJsonc(file, fs);
 const readYamlWrapper = (/** @type {ConfigurationHandlerParams} */ { file, fs }) => readYaml(file, fs);
-const importOptionsModuleWrapper = async (/** @type {ConfigurationHandlerParams} */ { dir, file, noImport }) =>
-  clone_options(await importModule(dir, file, noImport));
+const importOptionsModuleWrapper = async (/** @type {ConfigurationHandlerParams} */ { dir, file, noModules }) =>
+  clone_options(await importModule(dir, file, noModules));
 // Configuration inputs need "extends" handled
 const readConfigWrapper = (/** @type {ConfigurationHandlerParams} */ { file, fs, parsers }) => readConfigPromise(file, parsers, fs);
-const importConfigModuleWrapper = async (/** @type {ConfigurationHandlerParams} */ { context, dir, file, noImport }) =>
-  extendConfigObject(context, clone_options(await importModule(dir, file, noImport)), file);
+const importConfigModuleWrapper = async (/** @type {ConfigurationHandlerParams} */ { context, dir, file, noModules }) =>
+  extendConfigObject(context, clone_options(await importModule(dir, file, noModules)), file);
 
 /** @type {ConfigurationFileAndHandler[] } */
 const optionsFiles = [
@@ -87601,9 +87813,11 @@ const configurationFiles = [
  * @returns {Promise<any>} Configuration file content.
  */
 const processFirstMatchingConfigurationFile = (context, fileAndHandlers, dir, memoizeFile) => {
-  const { fs, noImport, parsers } = context;
+  const { fs, noModules, parsers } = context;
+  const importExtension = /\.[cm]js$/iu;
+  const filteredFileAndHandlers = fileAndHandlers.filter(([ file ]) => !(noModules && importExtension.test(file)));
   return Promise.allSettled(
-    fileAndHandlers.map(([ name, handler ]) => {
+    filteredFileAndHandlers.map(([ name, handler ]) => {
       const file = pathPosix.join(dir, name);
       return fs.promises.access(file).then(() => [ file, handler ]);
     })
@@ -87612,7 +87826,7 @@ const processFirstMatchingConfigurationFile = (context, fileAndHandlers, dir, me
       /** @type {ConfigurationFileAndHandler} */
       const [ file, handler ] = values.find((result) => (result.status === "fulfilled"))?.value || [ "[UNUSED]", markdownlint_cli2_noop ];
       memoizeFile(file);
-      return handler({ context, dir, file, fs, noImport, parsers });
+      return handler({ context, dir, file, fs, noModules, parsers });
     });
 };
 
@@ -87758,7 +87972,7 @@ const enumerateFiles = async (
       : literalFiles;
   // Process glob patterns
   const files = [
-    ...await globby(filteredGlobPatterns, globbyOptions),
+    ...(await globby(filteredGlobPatterns, globbyOptions)),
     ...filteredLiteralFiles
   ];
   for (const file of files) {
@@ -87862,7 +88076,7 @@ const createDirInfos = async (
       }
       delete dirToDirInfo[dir];
     } else {
-      const { noImport } = context;
+      const { noModules } = context;
       const { markdownlintOptions, relativeDir } = dirInfo;
       const effectiveDir = relativeDir || dir;
       const effectiveModulePaths = resolveModulePaths(
@@ -87875,7 +88089,7 @@ const createDirInfos = async (
             [ effectiveDir, ...effectiveModulePaths ],
             // @ts-ignore
             markdownlintOptions.customRules,
-            noImport
+            noModules
           ).then((customRules) => {
             // Expand nested arrays (for packages that export multiple rules)
             markdownlintOptions.customRules = customRules.flat();
@@ -87887,7 +88101,7 @@ const createDirInfos = async (
           importModuleIdsAndParams(
             [ effectiveDir, ...effectiveModulePaths ],
             markdownlintOptions.markdownItPlugins,
-            noImport
+            noModules
           ).then((markdownItPlugins) => {
             markdownlintOptions.markdownItPlugins = markdownItPlugins;
           })
@@ -87961,6 +88175,7 @@ const createDirInfos = async (
   }
 
   // Apply configuration overrides
+  const validCombines = new Set([ "inherit", "merge", "replace" ]);
   /** @type {DirInfo[]} */
   const overrideDirInfos = [];
   for (const dirInfo of dirInfos) {
@@ -87968,11 +88183,18 @@ const createDirInfos = async (
     for (const override of overrides) {
       const { filter, config, combine } = override;
       // eslint-disable-next-line unicorn/prefer-continue
-      if (filter && config && (filter.length > 0) && ((combine === "merge") || (combine === "replace"))) {
+      if (config && filter && (filter.length > 0) && validCombines.has(combine)) {
         const filteredFiles = filterByGlobs(dirInfo.dir, dirInfo.files, filter);
         if (filteredFiles.length > 0) {
           dirInfo.files = dirInfo.files.filter((file) => !filteredFiles.includes(file));
-          const overrideConfig = (combine === "merge") ? { ...dirInfo.markdownlintOptions?.config, ...config } : config;
+          // combine === "replace"
+          let overrideConfig = config;
+          // eslint-disable-next-line max-depth
+          if (combine === "merge") {
+            overrideConfig = { ...dirInfo.markdownlintOptions?.config, ...config };
+          } else if (combine === "inherit") {
+            overrideConfig = { ...config, ...dirInfo.markdownlintOptions?.config };
+          }
           const overrideDirInfo = {
             ...dirInfo,
             "files": filteredFiles,
@@ -88091,6 +88313,7 @@ const lintFiles = (
               then((/** @type {string} */ original) => {
                 const fixed = applyFixes(original, errorInfos);
                 return fs.promises.writeFile(fileName, fixed, utf8);
+                // eslint-disable-next-line @stylistic/list-style
               })
             );
           }
@@ -88169,7 +88392,7 @@ const outputResults = async (
   /** @type {string[]} */ modulePaths,
   /** @type {Logger} */ logMessage,
   /** @type {Logger} */ logError,
-  /** @type {boolean} */ noImport
+  /** @type {boolean} */ noModules
 ) => {
   // eslint-disable-next-line unicorn/prefer-early-return
   if (outputFormatters || (results.length > 0)) {
@@ -88190,7 +88413,7 @@ const outputResults = async (
     const dir = relativeDir || baseDir;
     const dirs = [ dir, ...modulePaths ];
     const formattersAndParams = outputFormatters
-      ? await importModuleIdsAndParams(dirs, outputFormatters, noImport)
+      ? await importModuleIdsAndParams(dirs, outputFormatters, noModules)
       // eslint-disable-next-line no-inline-comments, unicorn/no-await-expression-member
       : [ [ (await Promise.resolve(/* import() eager */).then(__nccwpck_require__.t.bind(__nccwpck_require__, 7928, 19))).default ] ];
     await Promise.all(formattersAndParams.map((formatterAndParams) => {
@@ -88211,14 +88434,12 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
     fileContents,
     allowStdin
   } = params;
-  let {
-    noGlobs,
-    nonFileContents
-  } = params;
+  let { nonFileContents } = params;
   const logMessage = params.logMessage || markdownlint_cli2_noop;
   const logError = params.logError || markdownlint_cli2_noop;
   const fs = params.fs || external_node_fs_namespaceObject;
-  const noImport = Boolean(params.noImport);
+  let noGlobs = Boolean(params.noGlobs);
+  let noModules = Boolean(params.noModules);
   const baseDirSystem =
     (directory && external_node_path_namespaceObject.resolve(directory)) ||
     process.cwd();
@@ -88262,6 +88483,8 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
       shouldShowHelp = true;
     } else if (arg === "--no-globs") {
       noGlobs = true;
+    } else if (arg === "--no-modules") {
+      noModules = true;
     } else {
       return true;
     }
@@ -88271,7 +88494,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
     return showHelp(logMessage, true);
   }
   /** @type {ExecutionContext} */
-  const context = { baseDir, baseDirSystem, fs, noImport, "parsers": parsers_parsers };
+  const context = { baseDir, baseDirSystem, fs, noModules, "parsers": parsers_parsers };
   // Read argv configuration file (if relevant and present)
   let optionsArgv = null;
   let relativeDir = null;
@@ -88291,7 +88514,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
       globPatterns,
       optionsArgv || optionsDefault,
       fixDefault,
-      Boolean(noGlobs)
+      noGlobs
     );
   } finally {
     if (!baseOptions?.baseMarkdownlintOptions.noBanner && !formattingContext.formatting) {
@@ -88394,7 +88617,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
       modulePaths,
       logMessage,
       logError,
-      noImport
+      noModules
     );
   }
   // Return result
@@ -88417,7 +88640,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
  * @property {string} baseDir Base directory (POSIX).
  * @property {string} baseDirSystem Base directory (non-POSIX).
  * @property {FsLike} fs File system object.
- * @property {boolean} noImport No import.
+ * @property {boolean} noModules No modules.
  * @property {ConfigurationParser[]} parsers Configuration file parsers.
  */
 
@@ -88431,7 +88654,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
  * @property {Logger} [logError] Log error.
  * @property {Logger} [logMessage] Log message.
  * @property {boolean} [noGlobs] No globs.
- * @property {boolean} [noImport] No import.
+ * @property {boolean} [noModules] No modules.
  * @property {Record<string, string>} [nonFileContents] Non-file contents.
  * @property {Options} [optionsDefault] Options default.
  * @property {Options} [optionsOverride] Options override.
@@ -88448,7 +88671,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
  * @property {string} file Configuration file.
  * @property {FsLike} fs File system object.
  * @property {ConfigurationParser[]} parsers Configuration file parsers.
- * @property {boolean} noImport No import.
+ * @property {boolean} noModules No modules.
  */
 
 /** @typedef {[ string, (params: ConfigurationHandlerParams) => Promise<any> ] } ConfigurationFileAndHandler */
@@ -88457,7 +88680,7 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
  * @typedef Override
  * @property {string[]} filter Globs to filter.
  * @property {Configuration} config Configuration object.
- * @property {"merge"|"replace"} combine Combine strategy.
+ * @property {"inherit"|"merge"|"replace"} combine Combine strategy.
  */
 
 /**
@@ -88515,8 +88738,14 @@ const markdownlint_cli2_main = async (/** @type {Parameters} */ params) => {
  */
 
 /**
+ * @typedef LoggerOptions
+ * @property {boolean} [preserveAnsiEscapeCodes] True to preserve ANSI escape codes in console output.
+ */
+
+/**
  * @callback Logger
- * @param {string} msg Message.
+ * @param {string} message Message.
+ * @param {LoggerOptions} [options] Options.
  * @returns {void}
  */
 
