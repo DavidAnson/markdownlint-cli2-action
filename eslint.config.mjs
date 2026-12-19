@@ -74,6 +74,7 @@ export default defineConfig(
     ],
     "rules": {
       "package-json/dependency-version-range": [ "error", { "range": "exact" } ],
+      "package-json/no-overrides-in-published-package": "off",
       "package-json/prefer-files-field": "off",
       "package-json/require-engines": "off",
       "package-json/require-entry-point": "off",
