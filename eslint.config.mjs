@@ -45,7 +45,6 @@ export default defineConfig(
       "sort-imports": "off",
       "sort-keys": "off",
 
-      "@stylistic/array-bracket-spacing": [ "error", "always" ],
       "@stylistic/dot-location": [ "error", "object" ],
       "@stylistic/list-style": [ "error", {
         "overrides": {
